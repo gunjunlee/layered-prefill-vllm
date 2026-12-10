@@ -151,6 +151,9 @@ class SchedulerConfig:
     In real usage, this should be set in `EngineArgs.create_engine_config`.
     """
 
+    num_layer_groups: int = Field(default=1, ge=1)
+    """Number of decoder layer groups for prefill. One disables layered prefill."""
+
     is_multimodal_model: bool = False
     """True if the model is multimodal."""
 
@@ -264,6 +267,10 @@ class SchedulerConfig:
         return SchedulerConfig(**kwargs)
 
     def get_scheduler_cls(self) -> type["SchedulerInterface"]:
+        if self.num_layer_groups > 1:
+            from vllm.v1.core.sched.layered_prefill import LayeredPrefillScheduler
+
+            return LayeredPrefillScheduler
         if self.scheduler_cls is None:
             if self.async_scheduling:
                 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -308,6 +315,7 @@ class SchedulerConfig:
         ignored_factors = {
             "runner_type",
             "max_num_scheduled_tokens",
+            "num_layer_groups",
             "max_num_active_seqs",
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",

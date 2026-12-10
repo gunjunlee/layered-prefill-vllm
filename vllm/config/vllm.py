@@ -1976,6 +1976,11 @@ class VllmConfig:
                 "Modify KVEventsConfig.enable_kv_cache_events "
                 "to True to enable."
             )
+        if (
+            self.scheduler_config.num_layer_groups > 1
+            and current_platform.device_type != "tpu"
+        ):
+            raise ValueError("This layered prefill implementation requires TorchTPU.")
         current_platform.check_and_update_config(self)
 
         # After the platform hook, which has the last word on async scheduling.

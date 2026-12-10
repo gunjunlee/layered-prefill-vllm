@@ -306,6 +306,11 @@ class SchedulerOutput:
     # drafter can skip proposing them.
     skip_drafts: bool = False
 
+    layer_group_idx: int | None = None
+    layered_prefill_outputs: list["SchedulerOutput"] | None = None
+    layered_decode_output: "SchedulerOutput | None" = None
+    layered_completion_output: "SchedulerOutput | None" = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(
