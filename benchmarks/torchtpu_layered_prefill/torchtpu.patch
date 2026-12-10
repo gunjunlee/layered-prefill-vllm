@@ -1,0 +1,934 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 95bbf27..df52e3c 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -35,7 +35,7 @@ dependencies = [
+     # torch==2.13.0 above; a mismatched pair fails at operator-registration time,
+     # not at install time.
+     "torchvision==0.28.0",
+-    "torch_tpu==0.2.0",
++    "torch_tpu==0.3.0",
+     # High-bandwidth PJRT raw-transfer / KV-cache DMA engine backing the
+     # raiden KV connector (disaggregated serving) and host KV offload; the
+     # import name is `tpu_sync`. The wheel bundles one extension per
+diff --git a/src/vllm_torchtpu/distributed/pp_buffered.py b/src/vllm_torchtpu/distributed/pp_buffered.py
+index a4fa48b..6dfc2b1 100644
+--- a/src/vllm_torchtpu/distributed/pp_buffered.py
++++ b/src/vllm_torchtpu/distributed/pp_buffered.py
+@@ -95,6 +95,7 @@ from vllm.sequence import IntermediateTensors
+ from vllm_torchtpu.distributed.pp_engine import buffered_extra_steps
+ from vllm_torchtpu.logger import init_logger
+ from vllm_torchtpu.tracing.annotation import TraceAnnotation
++from vllm_torchtpu.utils import fresh_buffer
+ 
+ if TYPE_CHECKING:
+     from torch_tpu._internal.stream.streams import TpuEvent
+@@ -107,6 +108,7 @@ RESIDUAL = "residual"
+ 
+ # Tags are C ints; transfer numbers wrap well before they would overflow one.
+ _TAG_SPAN = 1 << 30
++_TPU_LANES = 128
+ 
+ _LIBTPU_REQUIREMENT = (
+     "The pipeline hand-off needs a libtpu whose transfers between hosts "
+@@ -214,7 +216,8 @@ def hbm_reserve_bytes(
+ def _first_and_last(x: torch.Tensor) -> tuple[float, float]:
+     """Reads a received tensor's first and last element on the host; the
+     runtime runs the read after the data has landed."""
+-    return float(x[0, 0].item()), float(x[-1, -1].item())
++    flat = x.reshape(-1)
++    return float(flat[0].item()), float(flat[-1].item())
+ 
+ 
+ class PPBuffered:
+@@ -261,6 +264,12 @@ class PPBuffered:
+         # so the order matches across stages.
+         self.carried = (HIDDEN_STATES, *extras)
+         self.template = dict(template)
++        self._hidden_width = template[HIDDEN_STATES][0][0]
++        # A PJRT copy requires the same physical layout at both ends. For
++        # widths that do not fill a TPU lane tile, XLA can choose opposite
++        # minor dimensions for the sum and the receive buffer. Pack those
++        # activations as a vector with a single dimension order.
++        self._pack_hidden = self._hidden_width % _TPU_LANES != 0
+         self.device = device
+         self.max_rows = int(max_rows)
+         self.depth = int(depth)
+@@ -322,6 +331,11 @@ class PPBuffered:
+     def _tag(self, transfer: int, index: int) -> int:
+         return (transfer * len(self.carried) + index) % _TAG_SPAN
+ 
++    def _wire_shape(self, key: str, rows: int) -> tuple[int, ...]:
++        if self._pack_hidden and key == HIDDEN_STATES:
++            return (rows * self._hidden_width,)
++        return (rows, *self.template[key][0])
++
+     def _post(self, transfer: int, rows: int) -> tuple[torch.Tensor, ...]:
+         """Posts the receives of one transfer of ``rows`` rows and returns
+         the tensors they land in."""
+@@ -335,8 +349,11 @@ class PPBuffered:
+             )
+         received = []
+         for index, key in enumerate(self.carried):
+-            shape, dtype = self.template[key]
+-            tensor = torch.empty((rows, *shape), dtype=dtype, device=self.device)
++            tensor = torch.empty(
++                self._wire_shape(key, rows),
++                dtype=self.template[key][1],
++                device=self.device,
++            )
+             # The returned work does not wait for the data; the forward that
+             # reads the tensor runs after it lands.
+             dist.irecv(tensor, src=self.prev, tag=self._tag(transfer, index))
+@@ -387,7 +404,7 @@ class PPBuffered:
+             if self.next is not None:
+                 sent = tuple(
+                     torch.full(
+-                        (rows, *self.template[key][0]),
++                        self._wire_shape(key, rows),
+                         self.global_rank + 1,
+                         dtype=self.template[key][1],
+                         device=self.device,
+@@ -548,6 +565,10 @@ class PPBuffered:
+                 f"{posted_rows} rows"
+             )
+         tensors = dict(zip(self.carried, received))
++        if self._pack_hidden:
++            tensors[HIDDEN_STATES] = fresh_buffer(
++                tensors[HIDDEN_STATES].reshape(rows, self._hidden_width)
++            )
+         # The residual is zero: the sum arrived as the hidden states.
+         zero = self._zero_residuals.get(rows)
+         if zero is None:
+@@ -591,6 +612,8 @@ class PPBuffered:
+                 f"PP buffered rank {self.rank}: forward {self._current} of {rows} "
+                 f"rows hands on {wrong}"
+             )
++        if self._pack_hidden:
++            outgoing = (fresh_buffer(total.reshape(-1)), *outgoing[1:])
+         _flush(outgoing)
+         self._queue_send(self._current, outgoing, _fence())
+ 
+diff --git a/src/vllm_torchtpu/platforms/pp_validation.py b/src/vllm_torchtpu/platforms/pp_validation.py
+index 1343b6a..20489b2 100644
+--- a/src/vllm_torchtpu/platforms/pp_validation.py
++++ b/src/vllm_torchtpu/platforms/pp_validation.py
+@@ -116,12 +116,17 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
+ 
+     unsupported = None
+     remedy = ""
+-    if parallel_config.tensor_parallel_size > 1:
+-        # On torch_tpu (dev20260813) a stage's TP collectives stall on the
+-        # first serving step, when the other stages are not launching the
+-        # same collectives; warmup, where every stage runs them, passes.
+-        unsupported = "tensor parallelism inside a stage"
+-        remedy = " Use --tensor-parallel-size 1."
++    if (
++        parallel_config.tensor_parallel_size > 1
++        and parallel_config.prefill_context_parallel_size > 1
++    ):
++        unsupported = "mixed tensor and prefill context parallelism inside a stage"
++    elif (
++        parallel_config.tensor_parallel_size > 1
++        and not _torch_tpu_builds_stage_meshes()
++    ):
++        unsupported = "tensor parallelism inside a stage with this torch_tpu"
++        remedy = " Upgrade to torch_tpu 0.3.0 or later."
+     elif (
+         parallel_config.prefill_context_parallel_size > 1
+         or (
+diff --git a/src/vllm_torchtpu/platforms/tpu_platform.py b/src/vllm_torchtpu/platforms/tpu_platform.py
+index e8d5b6b..7a37c0b 100644
+--- a/src/vllm_torchtpu/platforms/tpu_platform.py
++++ b/src/vllm_torchtpu/platforms/tpu_platform.py
+@@ -1132,6 +1132,10 @@ class TpuPlatform(Platform):
+         )
+         from vllm_torchtpu.compilation import helper_cache
+ 
++        if getattr(vllm_config.scheduler_config, "num_layer_groups", 1) > 1:
++            from vllm_torchtpu.runner.layered_prefill import validate_layered_prefill
++
++            validate_layered_prefill(vllm_config)
+         _validate_phased_profiling_config(vllm_config)
+         _validate_peer_replay_config(vllm_config)
+         helper_cache.helper_compile_cache_enabled(vllm_config)
+@@ -1262,7 +1266,8 @@ class TpuPlatform(Platform):
+             )
+ 
+             patch_executor_for_pp_buffered(vllm_config)
+-            _configure_pipeline_chunks(vllm_config)
++            if getattr(vllm_config.scheduler_config, "num_layer_groups", 1) == 1:
++                _configure_pipeline_chunks(vllm_config)
+ 
+         from vllm.config import CompilationMode
+ 
+diff --git a/src/vllm_torchtpu/runner/layered_prefill.py b/src/vllm_torchtpu/runner/layered_prefill.py
+new file mode 100644
+index 0000000..178dd7c
+--- /dev/null
++++ b/src/vllm_torchtpu/runner/layered_prefill.py
+@@ -0,0 +1,257 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Retain device activations between layered prefill iterations."""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++from typing import TYPE_CHECKING
++
++import torch
++from vllm.distributed import get_pp_group
++from vllm.distributed.utils import get_pp_indices
++from vllm.model_executor.layered_prefill import layer_group_context
++from vllm.sequence import IntermediateTensors
++from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
++
++from vllm_torchtpu.compilation.decorators import tpu_compile
++
++if TYPE_CHECKING:
++    from vllm.config import VllmConfig
++    from vllm.v1.core.sched.output import SchedulerOutput
++    from vllm.v1.outputs import ModelRunnerOutput
++
++    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
++
++
++def validate_layered_prefill(config: VllmConfig) -> None:
++    scheduler = config.scheduler_config
++    parallel = config.parallel_config
++    model = config.model_config
++    groups = scheduler.num_layer_groups
++    if (
++        scheduler.async_scheduling is not False
++        or scheduler.scheduler_cls is not None
++        or not scheduler.enable_chunked_prefill
++    ):
++        raise ValueError(
++            "TorchTPU layered prefill requires the built-in scheduler, "
++            "--no-async-scheduling and chunked prefill."
++        )
++    if (
++        parallel.pipeline_parallel_size > 2
++        or parallel.data_parallel_size != 1
++        or parallel.prefill_context_parallel_size != 1
++        or parallel.decode_context_parallel_size != 1
++        or config.speculative_config is not None
++        or config.kv_transfer_config is not None
++        or config.ec_transfer_config is not None
++        or config.lora_config is not None
++    ):
++        raise ValueError(
++            "TorchTPU layered prefill supports tensor parallelism within "
++            "up to two pipeline stages and no speculation, KV/encoder transfer or LoRA."
++        )
++    if model is None:
++        return
++    if (
++        model.runner_type != "generate"
++        or model.is_multimodal_model
++        or model.is_hybrid
++        or model.is_attention_free
++        or model.is_encoder_decoder
++    ):
++        raise ValueError(
++            "TorchTPU layered prefill requires a decoder-only text model with "
++            "attention."
++        )
++    for rank in range(parallel.pipeline_parallel_size):
++        start, end = get_pp_indices(
++            model.hf_text_config.num_hidden_layers,
++            rank,
++            parallel.pipeline_parallel_size,
++        )
++        if groups > end - start:
++            raise ValueError("--num-layer-groups must fit inside each pipeline stage.")
++
++
++class LayeredPrefill:
++    def __init__(self, model: torch.nn.Module, num_groups: int, eager: bool):
++        self.model = model
++        self.num_groups = num_groups
++        self.activations: dict[str, tuple[IntermediateTensors, int, int, int]] = {}
++
++        def forward(input_ids, positions, intermediate_tensors):
++            return model.forward(
++                input_ids=input_ids,
++                positions=positions,
++                intermediate_tensors=intermediate_tensors,
++            )
++
++        self.forward = forward if eager else tpu_compile(forward)
++
++    def remove_requests(self, output: SchedulerOutput) -> None:
++        for req_id in output.finished_req_ids | (output.preempted_req_ids or set()):
++            self.activations.pop(req_id, None)
++
++    def take(self, req_ids: Sequence[str], rows: int) -> IntermediateTensors:
++        # Keep whole TPU buffers across groups. Only a different request
++        # order, cancellation or a different chunk boundary needs repacking.
++        spans: list[tuple[IntermediateTensors, int, int]] = []
++        for req_id in req_ids:
++            source, start, end, valid = self.activations.pop(req_id)
++            if spans and spans[-1][0] is source and spans[-1][2] == start:
++                spans[-1] = (source, spans[-1][1], end)
++            else:
++                spans.append((source, start, end))
++        source, start, end = spans[0]
++        if (
++            len(spans) == 1
++            and start == 0
++            and end == valid
++            and source["hidden_states"].shape[0] == rows
++        ):
++            return source
++        padding = rows - sum(end - start for _, start, end in spans)
++        assert padding >= 0
++        packed = {}
++        for key, tensor in source.items():
++            pieces = [part[key][lo:hi] for part, lo, hi in spans]
++            if padding:
++                pieces.append(tensor.new_zeros((padding, *tensor.shape[1:])))
++            packed[key] = torch.cat(pieces) if len(pieces) > 1 else pieces[0]
++        return IntermediateTensors(packed)
++
++    def save(
++        self,
++        tensors: IntermediateTensors,
++        req_ids: Sequence[str],
++        counts: dict[str, int],
++    ) -> None:
++        valid = sum(counts[req_id] for req_id in req_ids)
++        start = 0
++        for req_id in req_ids:
++            end = start + counts[req_id]
++            self.activations[req_id] = (tensors, start, end, valid)
++            start = end
++
++    def execute_group(
++        self,
++        output: SchedulerOutput,
++        req_ids: Sequence[str],
++        input_ids: torch.Tensor,
++        positions: torch.Tensor,
++        first_rank: bool,
++    ) -> torch.Tensor | None:
++        group = output.layer_group_idx
++        assert group is not None
++        incoming = None
++        if group or not first_rank:
++            incoming = self.take(req_ids, input_ids.shape[0])
++        with layer_group_context(self.model, group, self.num_groups):
++            result = self.forward(input_ids, positions, incoming)
++        if isinstance(result, IntermediateTensors):
++            self.save(result, req_ids, output.num_scheduled_tokens)
++            return None
++        return result
++
++    def execute(
++        self, runner: TPUModelRunner, output: SchedulerOutput
++    ) -> ModelRunnerOutput | None:
++        self.remove_requests(output)
++        prefill_batch = runner._prefill_batch
++        assert prefill_batch is not None
++        stages = output.layered_prefill_outputs
++        decode_batch = runner.input_batch
++        # Housekeeping runs in the active batch. Drop invalid IDs in the
++        # other persistent batch too, including same-tick reuse of an ID.
++        inactive = prefill_batch if stages is None else decode_batch
++        for req_id in output.finished_req_ids | (output.preempted_req_ids or set()):
++            inactive.remove_request(req_id)
++        if stages is None:
++            return runner.execute_model(output)
++
++        rank = get_pp_group().rank_in_group
++        stage = stages[rank]
++        last_group = self.num_groups - 1
++        decode = output.layered_decode_output
++        assert decode is not None
++        complete = stages[-1].layer_group_idx == last_group
++        joint = complete and bool(decode.num_scheduled_tokens)
++
++        # PP=2: post the producer's completed batch before running our
++        # current (possibly older) local group. Decode shares this channel.
++        handoff = runner._pp_handoff
++        transfer = stages[0]
++        transfer_rows = 0
++        if handoff is not None and transfer.layer_group_idx == last_group:
++            from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
++
++            transfer_rows = _get_padded_token_len(
++                runner.num_tokens_paddings, transfer.total_num_scheduled_tokens
++            )
++            if not runner._pp_is_first:
++                handoff.begin_step([transfer_rows])
++
++        runner.input_batch = prefill_batch
++        try:
++            runner.execute_model(stage, joint_sampling=joint)
++            prefill_state = runner.execute_model_state
++            runner.execute_model_state = None
++        finally:
++            runner.input_batch = decode_batch
++
++        if transfer_rows:
++            assert handoff is not None
++            counts = transfer.num_scheduled_tokens
++            req_ids = list(counts)
++            incoming = handoff.start_forward(transfer_rows)
++            if runner._pp_is_first:
++                outgoing = self.take(req_ids, transfer_rows)
++                handoff.end_forward(outgoing.tensors, transfer_rows)
++            else:
++                assert incoming is not None
++                self.save(incoming, req_ids, counts)
++                handoff.end_forward(None, transfer_rows)
++
++        if not (complete or decode.num_scheduled_tokens):
++            return EMPTY_MODEL_RUNNER_OUTPUT
++        runner.execute_model(decode, joint_sampling=joint)
++        if prefill_state is not None:
++            # Decode rows are already in their forward order. Append prefill
++            # in its local forward order and sample both with the stock sampler.
++            for req_id in prefill_batch.req_ids:
++                decode_batch.add_request(runner.requests[req_id])
++            decode_batch.refresh_metadata()
++            state = runner.execute_model_state
++            if state is None:
++                runner.execute_model_state = prefill_state
++            else:
++                state.scheduler_output = output.layered_completion_output
++                state.logits_list.extend(prefill_state.logits_list)
++                state.num_reqs_list.extend(prefill_state.num_reqs_list)
++                state.spec_decode_metadata_list.extend(
++                    prefill_state.spec_decode_metadata_list
++                )
++                state.distributed_sampling_modes.extend(
++                    prefill_state.distributed_sampling_modes
++                )
++                state.mamba_state_indices_list.extend(
++                    prefill_state.mamba_state_indices_list
++                )
++                state.mamba_boundary_plans.extend(prefill_state.mamba_boundary_plans)
++                state.prompt_logprobs_chunks.extend(
++                    prefill_state.prompt_logprobs_chunks
++                )
++        return None
+diff --git a/src/vllm_torchtpu/runner/tpu_runner.py b/src/vllm_torchtpu/runner/tpu_runner.py
+index 2c29e2c..152e806 100644
+--- a/src/vllm_torchtpu/runner/tpu_runner.py
++++ b/src/vllm_torchtpu/runner/tpu_runner.py
+@@ -868,6 +868,8 @@ class TPUModelRunner(GPUModelRunner):
+         # Pipeline parallelism: this worker runs one stage's layer slice.
+         # Stages before the last hand their hidden states to the next stage
+         # instead of sampling; stages after the first take them as input.
++        self.layered_prefill = None
++        self._prefill_batch = None
+         self._pp_is_first, self._pp_is_last = pp_rank_flags(vllm_config.parallel_config)
+         self._mtp_prefill_only = self._prefill_only_mtp(
+             vllm_config.parallel_config, self._pcp_enabled, self._mtp_enabled
+@@ -1940,6 +1942,21 @@ class TPUModelRunner(GPUModelRunner):
+ 
+         self.num_xla_graphs += new_compiled_graphs
+ 
++    def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
++        if (
++            self.layered_prefill is not None
++            and self._pp_handoff is not None
++            and scheduler_output.layer_group_idx is None
++        ):
++            # Decode transfers carry rows without request IDs. Local prefill
++            # completions may leave the two ranks in different row orders.
++            for dest, req_id in enumerate(scheduler_output.num_scheduled_tokens):
++                src = self.input_batch.req_id_to_index[req_id]
++                if src != dest:
++                    self.input_batch.swap_states(src, dest)
++        else:
++            super()._may_reorder_batch(scheduler_output)
++
+     def _reorder_batch_for_rpa(
+         self, scheduler_output: "SchedulerOutput"
+     ) -> tuple[int, int]:
+@@ -4603,6 +4620,8 @@ class TPUModelRunner(GPUModelRunner):
+         self,
+         scheduler_output: "SchedulerOutput",
+         intermediate_tensors: IntermediateTensors | None = None,
++        *,
++        joint_sampling: bool = False,
+     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput | None:
+         if self.execute_model_state is not None:
+             raise RuntimeError(
+@@ -4686,10 +4705,16 @@ class TPUModelRunner(GPUModelRunner):
+         )
+         if readmitted is not None:
+             scheduler_output, num_decode_reqs, num_windowed_reqs = readmitted
+-        if self._pp_handoff is not None and not self._pp_is_first:
++        layered = (
++            self.layered_prefill
++            if getattr(scheduler_output, "layer_group_idx", None) is not None
++            else None
++        )
++        pp_handoff = self._pp_handoff if layered is None else None
++        if pp_handoff is not None and not self._pp_is_first:
+             # Post this step's receives first, so the previous stage can send
+             # while this one prepares its inputs.
+-            self._pp_handoff.begin_step(self._pp_forward_rows(scheduler_output))
++            pp_handoff.begin_step(self._pp_forward_rows(scheduler_output))
+ 
+         # Run the multimodal (vision) encoder. vLLM's base
+         # GPUModelRunner.execute_model does this; our override must do it
+@@ -4779,9 +4804,13 @@ class TPUModelRunner(GPUModelRunner):
+             tuple[prompt_logprobs.PromptLogprobsChunk, torch.Tensor]
+         ] = []
+         is_draft_model = self._is_async_drafter
+-        top_tokens = self._greedy_top_tokens_this_step()
++        # A shared sampling pass needs a common logits representation even
++        # when only one of its two batches requests grammar or logprobs.
++        top_tokens = not joint_sampling and self._greedy_top_tokens_this_step()
+         can_use_distributed = (
+-            not top_tokens and self._distributed_sampling_step_eligible()
++            not joint_sampling
++            and not top_tokens
++            and self._distributed_sampling_step_eligible()
+         )
+         distributed_sampling_modes: list[
+             distributed_sampling_ops.DistributedSamplingMode | None
+@@ -4904,12 +4933,14 @@ class TPUModelRunner(GPUModelRunner):
+             num_tokens_padded = sizing_input.shape[0]
+             self._token_padding_update(num_tokens_padded)
+             intermediate_tensors = None
+-            if self._pp_handoff is not None:
+-                intermediate_tensors = self._pp_handoff.start_forward(num_tokens_padded)
++            if pp_handoff is not None:
++                intermediate_tensors = pp_handoff.start_forward(num_tokens_padded)
+                 self._pp_take_topk_indices(intermediate_tensors, num_tokens_padded)
+ 
+             trace_kwargs: dict[str, Any] = {}
+             if TraceAnnotation.is_enabled():
++                if layered is not None:
++                    trace_kwargs["layer_group_idx"] = scheduler_output.layer_group_idx
+                 trace_kwargs.update(
+                     extract_request_ids_for_tracing(
+                         self.input_batch.req_ids, start_index, num_reqs
+@@ -4980,7 +5011,21 @@ class TPUModelRunner(GPUModelRunner):
+                 ),
+                 self._stage_timing.stage("main_forward"),
+             ):
+-                if model_kwargs is None:
++                if layered is not None:
++                    assert input_ids is not None
++                    hidden_states = layered.execute_group(
++                        scheduler_output,
++                        self.input_batch.req_ids[start_index:end_index],
++                        input_ids,
++                        self.position_ids,
++                        self._pp_is_first,
++                    )
++                    aux_hidden_states = None
++                    if hidden_states is None:
++                        start_index = end_index
++                        chunk_index += 1
++                        continue
++                elif model_kwargs is None:
+                     hidden_states, aux_hidden_states = self.forward_model(
+                         input_ids=input_ids,
+                         positions=self.position_ids,
+@@ -5021,16 +5066,16 @@ class TPUModelRunner(GPUModelRunner):
+             if not self._pp_is_last:
+                 # The next stage continues this chunk; logits and sampling
+                 # happen on the last stage.
+-                assert self._pp_handoff is not None
+-                self._pp_handoff.end_forward(
++                assert pp_handoff is not None
++                pp_handoff.end_forward(
+                     self._pp_outgoing_tensors(hidden_states.tensors, num_tokens_padded),
+                     num_tokens_padded,
+                 )
+                 start_index = end_index
+                 chunk_index += 1
+                 continue
+-            if self._pp_handoff is not None:
+-                self._pp_handoff.end_forward(None, num_tokens_padded)
++            if pp_handoff is not None:
++                pp_handoff.end_forward(None, num_tokens_padded)
+             # The last stage returns the final hidden states, not
+             # IntermediateTensors.
+             hidden_states = cast(torch.Tensor, hidden_states)
+@@ -5162,6 +5207,8 @@ class TPUModelRunner(GPUModelRunner):
+             start_index = end_index
+             chunk_index += 1
+ 
++        if layered is not None and not logits_list:
++            return EMPTY_MODEL_RUNNER_OUTPUT
+         if not self._pp_is_last:
+             self._pp_pending_scheduler_output = scheduler_output
+             self._pp_pending_kv_save_nan_check = nan_check
+@@ -6747,6 +6794,13 @@ class TPUModelRunner(GPUModelRunner):
+             )
+         validate_online_fp8(model, self.vllm_config.quant_config)
+         self.model = model
++        groups = getattr(self.scheduler_config, "num_layer_groups", 1)
++        if groups > 1:
++            from vllm_torchtpu.runner.layered_prefill import LayeredPrefill
++
++            self.layered_prefill = LayeredPrefill(
++                model, groups, self.model_config.enforce_eager
++            )
+         if self.model_adapter is not None:
+             self.model_adapter.bind_model(model)
+         if self.lora_config is not None:
+@@ -10170,6 +10224,13 @@ class TPUModelRunner(GPUModelRunner):
+             raise ValueError("kernel_block_sizes is required on TPU")
+         super().may_reinitialize_input_batch(kv_cache_config)
+         install_kernel_block_tables(self.input_batch.block_table, kernel_block_sizes)
++        if getattr(self.scheduler_config, "num_layer_groups", 1) > 1:
++            # Prefill revisits the same requests across groups. A separate
++            # batch keeps decode rows, prompt IDs and page tables persistent.
++            self._prefill_batch = self._new_input_batch()
++            install_kernel_block_tables(
++                self._prefill_batch.block_table, kernel_block_sizes
++            )
+         if self.input_batch.block_table:
+             self.max_num_blocks_per_req = self.input_batch.block_table[
+                 0
+diff --git a/src/vllm_torchtpu/runner/vllm_v1/worker/gpu_model_runner.py b/src/vllm_torchtpu/runner/vllm_v1/worker/gpu_model_runner.py
+index 95cce69..52efa33 100644
+--- a/src/vllm_torchtpu/runner/vllm_v1/worker/gpu_model_runner.py
++++ b/src/vllm_torchtpu/runner/vllm_v1/worker/gpu_model_runner.py
+@@ -106,7 +106,10 @@ from vllm.v1.worker.utils import (
+ )
+ 
+ from vllm_torchtpu.logger import init_logger
+-from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import build_logitsprocs
++from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import (
++    LogitsProcessors,
++    build_logitsprocs,
++)
+ from vllm_torchtpu.runner.vllm_v1.sample.logits_processor.interface import (
+     LogitsProcessor,
+ )
+@@ -289,30 +292,15 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
+             self.parallel_config.cp_kv_cache_interleave_size
+         )
+         # Capture warmup providers registered by the initial placeholder InputBatch
+-        self.input_batch = InputBatch(
+-            max_num_reqs=self.max_num_reqs,
+-            # We need to use the encoder length for encoder-decoder
+-            # because of KV cache for cross-attention.
+-            max_model_len=max(self.max_model_len, self.max_encoder_len),
+-            max_num_batched_tokens=self.max_num_tokens,
+-            device=self.device,
+-            vocab_size=self.model_config.get_vocab_size(),
+-            block_sizes=[placeholder_block_size],
+-            max_num_blocks_per_req=[placeholder_max_num_blocks],
+-            num_spec_tokens=self.num_spec_tokens,
+-            logitsprocs=build_logitsprocs(
++        self.input_batch = self._new_input_batch(
++            build_logitsprocs(
+                 self.vllm_config,
+                 self.device,
+                 PIN_MEMORY,
+                 self.is_pooling_model,
+                 custom_logitsprocs,
+             ),
+-            # We currently don't know whether a particular custom logits processor
+-            # uses output token ids so we set this conservatively.
+-            logitsprocs_need_output_token_ids=bool(custom_logitsprocs),
+-            is_pooling_model=self.is_pooling_model,
+-            cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
+-            use_replayssm=self.cache_config.use_replayssm,
++            need_output_ids=bool(custom_logitsprocs),
+         )
+ 
+         # Separate cuda stream for overlapping transfer of sampled token ids from
+@@ -1494,21 +1482,9 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
+             )
+             # Capture warmup providers registered after final KV-cache geometry is known
+             with self.jit_warmup_registry.activate():  # type: ignore[attr-defined]
+-                self.input_batch = InputBatch(
+-                    max_num_reqs=self.max_num_reqs,
+-                    max_model_len=max_model_len,
+-                    max_num_batched_tokens=self.max_num_tokens,
+-                    device=self.device,
+-                    vocab_size=self.model_config.get_vocab_size(),
+-                    block_sizes=block_sizes,
+-                    max_num_blocks_per_req=max_num_blocks,
+-                    num_spec_tokens=self.num_spec_tokens,
+-                    logitsprocs=self.input_batch.logitsprocs,
+-                    logitsprocs_need_output_token_ids=self.input_batch.logitsprocs_need_output_token_ids,
+-                    is_pooling_model=self.is_pooling_model,
+-                    cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
+-                    use_replayssm=self.cache_config.use_replayssm,
+-                    slot_mapping_modes=slot_mapping_modes,
++                self.input_batch = self._new_input_batch(
++                    self.input_batch.logitsprocs,
++                    self.input_batch.logitsprocs_need_output_token_ids,
+                 )
+ 
+         assert self._init_block_sizes == block_sizes, (
+@@ -1516,6 +1492,26 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
+             f"kv_cache block_sizes {block_sizes}"
+         )
+ 
++    def _new_input_batch(
++        self, logitsprocs: LogitsProcessors | None = None, need_output_ids: bool = False
++    ) -> InputBatch:
++        return InputBatch(
++            max_num_reqs=self.max_num_reqs,
++            max_model_len=max(self.max_model_len, self.max_encoder_len),
++            max_num_batched_tokens=self.max_num_tokens,
++            device=self.device,
++            vocab_size=self.model_config.get_vocab_size(),
++            block_sizes=self._init_block_sizes,
++            max_num_blocks_per_req=self._init_max_num_blocks,
++            num_spec_tokens=self.num_spec_tokens,
++            logitsprocs=logitsprocs,
++            logitsprocs_need_output_token_ids=need_output_ids,
++            is_pooling_model=self.is_pooling_model,
++            cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
++            use_replayssm=self.cache_config.use_replayssm,
++            slot_mapping_modes=self._init_slot_mapping_modes,
++        )
++
+     @contextmanager
+     def timed_encoder_operation(
+         self,
+diff --git a/src/vllm_torchtpu/worker/tpu_worker.py b/src/vllm_torchtpu/worker/tpu_worker.py
+index 2d5037e..f97e39b 100644
+--- a/src/vllm_torchtpu/worker/tpu_worker.py
++++ b/src/vllm_torchtpu/worker/tpu_worker.py
+@@ -836,6 +836,9 @@ class TPUWorker(WorkerBase):
+         )
+ 
+     def execute_model(self, scheduler_output):
++        layered = self.model_runner.layered_prefill
++        if layered is not None:
++            return layered.execute(self.model_runner, scheduler_output)
+         return self.model_runner.execute_model(scheduler_output)
+ 
+     def sample_tokens(self, grammar_output):
+diff --git a/tests/runner/test_layered_prefill.py b/tests/runner/test_layered_prefill.py
+new file mode 100644
+index 0000000..e259838
+--- /dev/null
++++ b/tests/runner/test_layered_prefill.py
+@@ -0,0 +1,208 @@
++# SPDX-License-Identifier: Apache-2.0
++from dataclasses import replace
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++import torch
++from vllm.distributed import parallel_state
++from vllm.sequence import IntermediateTensors
++from vllm.v1.core.sched.output import SchedulerOutput
++
++from vllm_torchtpu.runner.layered_prefill import LayeredPrefill
++from vllm_torchtpu.runner.tpu_runner import ExecuteModelState
++
++
++def plan(group, **counts):
++    return replace(
++        SchedulerOutput.make_empty(),
++        layer_group_idx=group,
++        num_scheduled_tokens=counts,
++        total_num_scheduled_tokens=sum(counts.values()),
++    )
++
++
++class Decoder(torch.nn.Module):
++    """A PP decoder with distinct noncommuting layers and a residual."""
++
++    def __init__(self, start, end):
++        super().__init__()
++        self.start_layer, self.end_layer = start, end
++        self.layers = torch.nn.ModuleList(torch.nn.Linear(2, 2) for _ in range(6))
++
++    def forward(self, input_ids, positions, intermediate_tensors=None):
++        pp = parallel_state.get_pp_group()
++        if pp.is_first_rank:
++            hidden = torch.stack((input_ids, positions), dim=1).float()
++            residual = torch.zeros_like(hidden)
++        else:
++            hidden = intermediate_tensors["hidden_states"]
++            residual = intermediate_tensors["residual"]
++        for layer in self.layers[self.start_layer : self.end_layer]:
++            hidden, residual = layer(hidden + residual), hidden
++        if pp.is_last_rank:
++            return hidden + residual
++        return IntermediateTensors({"hidden_states": hidden, "residual": residual})
++
++
++def rank(index, size):
++    return SimpleNamespace(
++        rank_in_group=index, is_first_rank=index == 0, is_last_rank=index == size - 1
++    )
++
++
++def test_layer_groups_match_full_forward_through_pp_with_reordered_requests():
++    ids = torch.arange(4)
++    positions = torch.tensor([0, 1, 2, 0])
++    model = Decoder(0, 6)
++    with patch.object(parallel_state, "_PP", rank(0, 1)):
++        expected = model(ids, positions)
++    # Split after layer 3, with two uneven groups per stage. The producer
++    # runs A,B locally, the wire carries B,A, and the consumer runs A,B.
++    wire = None
++    for i in (0, 1):
++        model.start_layer, model.end_layer = 3 * i, 3 * i + 3
++        layered = LayeredPrefill(model, 2, eager=True)
++        counts = {"b": 1, "a": 3}
++        if i:
++            layered.save(wire, ["b", "a"], counts)
++        with patch.object(parallel_state, "_PP", rank(i, 2)):
++            for group in range(2):
++                result = layered.execute_group(
++                    plan(group, **counts), ["a", "b"], ids, positions, i == 0
++                )
++                assert (model.start_layer, model.end_layer) == (3 * i, 3 * i + 3)
++                if i == 0 or group == 0:
++                    assert result is None
++        if i == 0:
++            wire = layered.take(["b", "a"], 4)
++    torch.testing.assert_close(result, expected)
++
++
++def test_contiguous_activations_reused_and_aborted_rows_removed():
++    layered = LayeredPrefill(Decoder(0, 6), 2, eager=True)
++    src = IntermediateTensors({"hidden_states": torch.arange(8)[:, None]})
++    counts = {"a": 2, "b": 3, "c": 1}
++    layered.save(src, list(counts), counts)
++    assert layered.take(list(counts), 8) is src
++    layered.save(src, list(counts), counts)
++    layered.remove_requests(replace(plan(None), finished_req_ids={"b"}))
++    assert layered.take(["c", "a"], 4)["hidden_states"].flatten().tolist() == [
++        5,
++        0,
++        1,
++        0,
++    ]
++    assert not layered.activations
++    layered.save(src, list(counts), counts)
++    assert layered.take(["a"], 8)["hidden_states"].flatten().tolist() == [
++        0,
++        1,
++        0,
++        0,
++        0,
++        0,
++        0,
++        0,
++    ]
++
++
++def test_last_stage_receives_next_batch_while_finishing_and_decoding():
++    layered = LayeredPrefill(Decoder(3, 6), 2, eager=True)
++    stage0, stage1 = plan(1, next_request=3), plan(1, a=2, b=1)
++    decode = plan(None, d=1)
++    completion = plan(None, d=1, a=2, b=1)
++    output = replace(
++        completion,
++        layered_prefill_outputs=[stage0, stage1],
++        layered_decode_output=decode,
++        layered_completion_output=completion,
++    )
++    prefill_batch, decode_batch = Mock(), Mock()
++    prefill_batch.req_ids = ["b", "a"]
++    handoff = Mock()
++    wire = IntermediateTensors({"hidden_states": torch.arange(4)[:, None]})
++    handoff.start_forward.return_value = wire
++    runner = SimpleNamespace(
++        _prefill_batch=prefill_batch,
++        input_batch=decode_batch,
++        _pp_is_first=False,
++        _pp_handoff=handoff,
++        num_tokens_paddings=[4],
++        execute_model_state=None,
++        requests={"a": "a", "b": "b"},
++    )
++    events = []
++    handoff.begin_step.side_effect = lambda rows: events.append(("post", rows))
++
++    def execute(step, *, joint_sampling):
++        assert joint_sampling and runner.execute_model_state is None
++        is_prefill = step is stage1
++        assert runner.input_batch is (prefill_batch if is_prefill else decode_batch)
++        events.append(("forward", list(step.num_scheduled_tokens)))
++        runner.execute_model_state = ExecuteModelState(
++            scheduler_output=step,
++            logits_list=[torch.tensor([2, 1] if is_prefill else [3])],
++            pooler_output_list=[],
++            num_reqs_list=[2 if is_prefill else 1],
++            spec_decode_metadata_list=[None],
++            distributed_sampling_modes=[None],
++            mamba_state_indices_list=[None],
++            mamba_boundary_plans=[None],
++        )
++
++    runner.execute_model = execute
++    with patch.object(parallel_state, "_PP", rank(1, 2)):
++        assert layered.execute(runner, output) is None
++    assert events == [("post", [4]), ("forward", ["a", "b"]), ("forward", ["d"])]
++    assert layered.take(["next_request"], 4) is wire
++    assert [args.args for args in decode_batch.add_request.call_args_list] == [
++        ("b",),
++        ("a",),
++    ]
++    assert runner.input_batch is decode_batch
++    state = runner.execute_model_state
++    assert state.scheduler_output is completion
++    assert state.num_reqs_list == [1, 2]
++    assert torch.cat(state.logits_list).tolist() == [3, 2, 1]
++
++
++def test_first_stage_sends_completed_prefill_in_wire_order_before_decode():
++    stage = plan(1, a=1, b=2)
++    decode = plan(None, d=1)
++    output = replace(
++        decode,
++        layered_prefill_outputs=[stage, plan(0, old=1)],
++        layered_decode_output=decode,
++        layered_completion_output=decode,
++    )
++    layered = LayeredPrefill(Decoder(0, 3), 2, eager=True)
++    src = IntermediateTensors({"hidden_states": torch.tensor([[20], [21], [10], [0]])})
++    handoff = Mock()
++    send = []
++    handoff.end_forward.side_effect = lambda tensors, rows: send.append(
++        tensors["hidden_states"].flatten().tolist()
++    )
++    primary, secondary = Mock(), Mock()
++    runner = SimpleNamespace(
++        input_batch=primary,
++        _prefill_batch=secondary,
++        execute_model_state=None,
++        num_tokens_paddings=[4],
++        _pp_is_first=True,
++        _pp_handoff=handoff,
++    )
++
++    def execute(step, *, joint_sampling):
++        assert not joint_sampling
++        if step is stage:
++            assert runner.input_batch is secondary
++            layered.save(src, ["b", "a"], stage.num_scheduled_tokens)
++        else:
++            assert step is decode and runner.input_batch is primary
++            assert send == [[10, 20, 21, 0]]
++
++    runner.execute_model = execute
++    with patch.object(parallel_state, "_PP", rank(0, 2)):
++        assert layered.execute(runner, output) is None
++    assert not layered.activations
++    handoff.begin_step.assert_not_called()
